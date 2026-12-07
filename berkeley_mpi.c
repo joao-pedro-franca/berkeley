@@ -6,12 +6,13 @@
 #include <stdio.h> // Leitura do teclado e saída no terminal.
 #include <stdlib.h> // Alocação de memória e qsort.
 #include <string.h> // Cópia de vetores e validação de texto.
-#include <math.h> // Valor absoluto e resto de divisão real.
+#include <math.h> // Valor absoluto, arredondamento e resto de divisão real.
 
 enum { PEDIDO = 1, RESPOSTA, AJUSTE }; // Tags (tipos de mensagem): 1, 2 e 3.
 
 // Limite de distância da mediana para participar da média (segundos).
-#define LIMIAR 60.0
+// É digitado no início: use um valor maior que as diferenças esperadas.
+static double limiar;
 
 static double base, inicio, desvio; // Hora inicial, início da contagem e ajuste acumulado.
 
@@ -24,11 +25,11 @@ double relogio(void)
 // Mostra uma hora (em segundos) no formato HH:MM:SS.mmm.
 void mostrar_hora(double t)
 {
-    t = fmod(t, 86400.0); // exibe apenas a hora do dia
-    if (t < 0) t += 86400.0; // Normaliza horários negativos.
-    int s = (int)t; // Separa os segundos inteiros.
+    long long ms = llround(t * 1000) % 86400000; // Arredonda para milissegundos; exibe apenas a hora do dia.
+    if (ms < 0) ms += 86400000; // Normaliza horários negativos.
+    int s = (int)(ms / 1000); // Separa os segundos inteiros.
     printf("%02d:%02d:%02d.%03d", s / 3600, (s / 60) % 60, s % 60, // %02d: dois dígitos.
-           (int)((t - s) * 1000)); // Fração de segundo em milissegundos.
+           (int)(ms % 1000)); // Fração de segundo em milissegundos.
 }
 
 // Consulta os n nós: dif guarda diferenças (s) e rtt, atrasos de ida e volta (s).
@@ -44,6 +45,8 @@ void consultar(int n, double *dif, double *rtt)
         MPI_Recv(&hora, 1, MPI_DOUBLE, i, RESPOSTA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
         rtt[i] = MPI_Wtime() - t0; // RTT: tempo total de ida e volta.
         dif[i] = hora + rtt[i] / 2 - relogio(); // Compensa metade do RTT e compara ao mestre.
+        // Relógio de 24 h: usa a menor distância (23:59:58 e 00:00:02 diferem 4 s, não 86396 s).
+        dif[i] = remainder(dif[i], 86400.0);
     }
 }
 
@@ -62,7 +65,25 @@ int comparar(const void *a, const void *b)
     return (x > y) - (x < y); // -1, 0 ou 1; ordena em ordem crescente.
 }
 
-// Dispersão: maior diferença menos a menor, entre todos os relógios.
+// Abre o círculo de 24 h no maior intervalo vazio, evitando cortar um grupo próximo.
+void alinhar(int n, double *dif, double *ordenado)
+{
+    memcpy(ordenado, dif, (size_t)n * sizeof(double)); // Copia para não alterar a ordem dos nós.
+    qsort(ordenado, (size_t)n, sizeof(double), comparar); // Ordena as diferenças em volta do círculo.
+    // Começa pelo intervalo que dá a volta (do maior valor até o menor, passando pela meia-noite).
+    double corte = ordenado[0], maior = corte + 86400.0 - ordenado[n - 1];
+    for (int i = 1; i < n; i++) // Procura o maior intervalo entre vizinhos.
+        if (ordenado[i] - ordenado[i - 1] > maior) {
+            maior = ordenado[i] - ordenado[i - 1]; // Novo maior intervalo vazio.
+            corte = ordenado[i]; // O círculo será aberto logo antes deste valor.
+        }
+    for (int i = 0; i < n; i++) // Valores antes do corte dão uma volta (+24 h).
+        if (dif[i] < corte) dif[i] += 86400.0;
+    double origem = dif[0]; // Mantém a diferença do mestre igual a zero.
+    for (int i = 0; i < n; i++) dif[i] -= origem;
+}
+
+// Dispersão: extensão do menor arco que contém todos os relógios.
 double dispersao(int n, const double *dif)
 {
     double menor = dif[0], maior = dif[0]; // Começa pelo mestre.
@@ -75,17 +96,18 @@ double dispersao(int n, const double *dif)
 // Executa a rodada de Berkeley no coordenador.
 void mestre(int n)
 {
-    double *dif = malloc(3 * sizeof(double) * n); // Reserva espaço para 3 vetores de n doubles.
+    double *dif = malloc(3 * sizeof(double) * (size_t)n); // Reserva espaço para 3 vetores de n doubles.
     if (!dif) MPI_Abort(MPI_COMM_WORLD, 1); // Encerra todos se faltar memória.
     double *rtt = dif + n, *ordenado = rtt + n; // Divide a alocação em três vetores.
 
     // 1. Consulta os relógios de todos os nós.
     double agora = relogio(); // Instante de referência para mostrar as horas.
     consultar(n, dif, rtt); // Preenche os vetores por índice do nó.
+    alinhar(n, dif, ordenado); // Evita separar relógios próximos na virada do dia.
     double antes = dispersao(n, dif); // Guarda a dispersão inicial.
     // 2. Ordena uma cópia das diferenças para calcular a mediana.
-    memcpy(ordenado, dif, n * sizeof(double)); // Preserva índices dos nós em dif.
-    qsort(ordenado, n, sizeof(double), comparar); // Ordena a cópia usando o comparador.
+    memcpy(ordenado, dif, (size_t)n * sizeof(double)); // Preserva índices dos nós em dif.
+    qsort(ordenado, (size_t)n, sizeof(double), comparar); // Ordena a cópia usando o comparador.
     // n % 2 testa se n é ímpar; ?: escolhe centro ou média dos dois centros.
     double mediana = (n % 2) ? ordenado[n / 2]
                              : (ordenado[n / 2 - 1] + ordenado[n / 2]) / 2;
@@ -94,7 +116,7 @@ void mestre(int n)
     double soma = 0; // Soma das diferenças aceitas.
     int aceitos = 0; // Quantidade de relógios aceitos.
     for (int i = 0; i < n; i++)
-        if (fabs(dif[i] - mediana) <= LIMIAR) { // fabs remove o sinal para medir distância.
+        if (fabs(dif[i] - mediana) <= limiar) { // fabs remove o sinal para medir distância.
             soma += dif[i]; // Soma a diferença com seu sinal.
             aceitos++; // Conta apenas quem participa da média.
         }
@@ -103,15 +125,15 @@ void mestre(int n)
     int sincronizar = aceitos > n / 2; // Exige maioria estrita.
     double media = sincronizar ? soma / aceitos : 0; // Evita divisão por zero sem maioria.
 
-    printf("\nAlgoritmo de Berkeley com %d processos\n\n", n);
+    printf("\nAlgoritmo de Berkeley com %d processos (limiar: %g s)\n\n", n, limiar);
     printf("No  Hora estimada  RTT(ms)  Diferenca(s)  Situacao    Ajuste(s)\n");
     // 4. Envia a correção relativa (média - diferença), inclusive aos descartados.
     for (int i = 0; i < n; i++) {
-        double ajuste = sincronizar ? media - dif[i] : 0; // Correção positiva adianta; negativa atrasa.
+        double ajuste = sincronizar ? remainder(media - dif[i], 86400.0) : 0; // Correção positiva adianta; negativa atrasa.
         printf("%2d  ", i);
         mostrar_hora(agora + dif[i]); // Hora estimada do nó na mesma referência.
         printf(" %8.3f %+13.3f  %-10s %+10.3f\n", rtt[i] * 1000, dif[i],
-               fabs(dif[i] - mediana) <= LIMIAR ? "aceito" : "descartado", ajuste);
+               fabs(dif[i] - mediana) <= limiar ? "aceito" : "descartado", ajuste);
         if (i == 0)
             desvio += ajuste; // O mestre corrige seu próprio relógio.
         else
@@ -127,6 +149,7 @@ void mestre(int n)
     // 5. Nova consulta para comprovar o efeito da sincronização.
     agora = relogio(); // Nova referência após corrigir o mestre.
     consultar(n, dif, rtt); // Preenche os vetores por índice do nó.
+    alinhar(n, dif, ordenado); // Mesmo alinhamento da primeira consulta.
     printf("\nNo  Hora estimada  Diferenca depois(s)\n");
     for (int i = 0; i < n; i++) {
         printf("%2d  ", i);
@@ -139,15 +162,24 @@ void mestre(int n)
     free(dif); // libera os três vetores
 }
 
-// Somente o mestre lê o teclado; distribui os horários com MPI.
+// Somente o mestre lê o teclado (limiar e horários); distribui os horários com MPI.
 int ler_horarios(int id, int n)
 {
     double *horas = NULL; // Vetor de horários iniciais (só no mestre).
     int valido = 1; // 1 = entrada válida; 0 = inválida.
     if (id == 0) {
-        horas = malloc(n * sizeof(double)); // Uma hora por processo.
+        horas = malloc((size_t)n * sizeof(double)); // Uma hora por processo.
         if (!horas) MPI_Abort(MPI_COMM_WORLD, 1);
-        for (int i = 0; i < n; i++) {
+        char linha[64], *resto; // Linha digitada e o que sobra após o número.
+        printf("Limiar de descarte em segundos: ");
+        fflush(stdout); // Mostra o pedido antes de aguardar a entrada.
+        limiar = fgets(linha, sizeof(linha), stdin) && strchr(linha, '\n')
+            ? strtod(linha, &resto) : 0; // Converte o texto em número.
+        if (limiar <= 0 || !isfinite(limiar) || (strcmp(resto, "\n") && strcmp(resto, "\r\n"))) { // Só aceita número positivo.
+            fprintf(stderr, "Limiar invalido. Use um numero de segundos maior que zero.\n");
+            valido = 0;
+        }
+        for (int i = 0; valido && i < n; i++) { // Só lê os horários se o limiar for válido.
             char texto[32];
             int h, m, s, fim; // Hora, minuto, segundo e caracteres lidos.
             printf("Hora inicial do no %d (HH:MM:SS): ", i);
@@ -200,5 +232,5 @@ int main(int argc, char **argv)
     }
 
     MPI_Finalize(); // Encerra o ambiente MPI.
-    return 0; // Término normal.
+    return 0;
 }
