@@ -6,7 +6,7 @@ berkeley: berkeley_mpi.c
 	$(CC) $(CFLAGS) -o berkeley berkeley_mpi.c -lm
 
 run: berkeley
-	mpirun --oversubscribe -np $(NP) ./berkeley $(ARGS)
+	mpirun --oversubscribe -np $(NP) ./berkeley
 
 test: berkeley
 	bash testar.sh
